@@ -1,0 +1,3 @@
+-keep class rikka.shizuku.** { *; }
+-keep class dev.rikka.shizuku.** { *; }
+-keep class org.opencv.** { *; }
