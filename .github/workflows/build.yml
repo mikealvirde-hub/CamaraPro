@@ -1,0 +1,46 @@
+name: Build Camara APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Organize flat files in runner workspace
+        run: |
+          mkdir -p src_flat res/values res/drawable
+          cp *.kt src_flat/ 2>/dev/null || true
+          if [ -f strings.xml ]; then cp strings.xml res/values/; fi
+          if [ -f ic_launcher_camera.xml ]; then cp ic_launcher_camera.xml res/drawable/; fi
+
+      - name: Install Android SDK Platform 34 & Build-Tools
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Generate Gradle Wrapper
+        run: |
+          gradle wrapper --gradle-version 8.7
+          chmod +x ./gradlew
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Upload Camara APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Camara-MT6878V-v2.3.2
+          path: build/outputs/apk/debug/*.apk
