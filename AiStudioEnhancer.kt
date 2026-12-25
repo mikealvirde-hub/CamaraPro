@@ -28,9 +28,11 @@ object AiStudioEnhancer {
     private const val KEY_API = "gemini_api_key"
     private const val KEY_AUTO_MODE = "auto_ia_mode" // OFF, FRONT, ALL
 
+    // Modelos actuales con soporte de edición de imagen
     private val CANDIDATE_MODELS = listOf(
         "gemini-2.5-flash-image",
-        "gemini-2.0-flash-exp-image-generation"
+        "gemini-2.5-flash-image-preview",
+        "gemini-2.0-flash-preview-image-generation"
     )
 
     private const val STUDIO_PROMPT =
@@ -116,7 +118,7 @@ object AiStudioEnhancer {
             val base64In = Base64.encodeToString(preparedJpeg, Base64.NO_WRAP)
 
             var enhancedBytes: ByteArray? = null
-            var lastError = "Sin respuesta de Estudio IA"
+            var bestError: String? = null
 
             val endpointsToTry = buildEndpoints(apiKey)
             for (endpoint in endpointsToTry) {
@@ -125,12 +127,18 @@ object AiStudioEnhancer {
                     enhancedBytes = bytes
                     break
                 } else if (err != null) {
-                    lastError = err
+                    // No sobrescribir un error de permisos/cuota (400/401/403/429) con un 404
+                    if (bestError == null || bestError.startsWith("API 404")) {
+                        bestError = err
+                    }
+                    if (!err.startsWith("API 404")) {
+                        break
+                    }
                 }
             }
 
             if (enhancedBytes == null) {
-                return@withContext EnhanceResult(false, lastError)
+                return@withContext EnhanceResult(false, bestError ?: "Sin respuesta de Estudio IA")
             }
 
             val decoded = BitmapFactory.decodeByteArray(enhancedBytes, 0, enhancedBytes.size)
@@ -152,7 +160,6 @@ object AiStudioEnhancer {
                 )
             }
 
-            // Si Android bloquea sobrescribir (ej. foto elegida desde la galería), guardamos en DCIM/Camara
             val savedUri = saveNewStudioJpeg(context, finalJpeg)
             if (savedUri != null) {
                 return@withContext EnhanceResult(
@@ -173,20 +180,15 @@ object AiStudioEnhancer {
 
     private fun buildEndpoints(apiKey: String): List<String> {
         val list = mutableListOf<String>()
-        val isVertexExpressKey = apiKey.startsWith("AQ.")
-        if (isVertexExpressKey) {
+        if (apiKey.startsWith("AQ.")) {
+            // Clave de Vertex AI Express Mode
             for (model in CANDIDATE_MODELS) {
                 list.add("https://aiplatform.googleapis.com/v1/publishers/google/models/$model:generateContent?key=$apiKey")
-            }
-            for (model in CANDIDATE_MODELS) {
-                list.add("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
             }
         } else {
+            // Clave estándar de Google AI Studio (AIza...)
             for (model in CANDIDATE_MODELS) {
                 list.add("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
-            }
-            for (model in CANDIDATE_MODELS) {
-                list.add("https://aiplatform.googleapis.com/v1/publishers/google/models/$model:generateContent?key=$apiKey")
             }
         }
         return list
