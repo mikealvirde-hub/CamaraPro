@@ -127,7 +127,6 @@ object AiStudioEnhancer {
                     enhancedBytes = bytes
                     break
                 } else if (err != null) {
-                    // No sobrescribir un error de permisos/cuota (400/401/403/429) con un 404
                     if (bestError == null || bestError.startsWith("API 404")) {
                         bestError = err
                     }
@@ -179,19 +178,9 @@ object AiStudioEnhancer {
     }
 
     private fun buildEndpoints(apiKey: String): List<String> {
-        val list = mutableListOf<String>()
-        if (apiKey.startsWith("AQ.")) {
-            // Clave de Vertex AI Express Mode
-            for (model in CANDIDATE_MODELS) {
-                list.add("https://aiplatform.googleapis.com/v1/publishers/google/models/$model:generateContent?key=$apiKey")
-            }
-        } else {
-            // Clave estándar de Google AI Studio (AIza...)
-            for (model in CANDIDATE_MODELS) {
-                list.add("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
-            }
+        return CANDIDATE_MODELS.map { model ->
+            "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
         }
-        return list
     }
 
     private fun prepareJpegForUpload(rawBytes: ByteArray, maxSide: Int): ByteArray? {
