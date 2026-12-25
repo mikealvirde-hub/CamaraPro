@@ -11,8 +11,8 @@ android {
         applicationId = "com.mike.camara"
         minSdk = 29
         targetSdk = 34
-        versionCode = 14
-        versionName = "2.4.0-MT6878V"
+        versionCode = 15
+        versionName = "2.4.1-MT6878V"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

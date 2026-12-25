@@ -102,12 +102,10 @@ class Camera2Engine(
     private var openCvReady: Boolean = false
     private var deviceOrientationDeg: Int = 0
 
-    // Máquina de estados para disparo fiable de Flash (precaptura AE + fallback LED sincronizado)
-    private var waitingForAePrecapture = false
-    private var aePrecaptureSeen = false
-    private var aeFlashRequiredSeen = false
-    private var aePrecaptureTimeoutRunnable: Runnable? = null
-    private var torchFlashFallbackActive = false
+    // Estado de exposición y sincronización exacta de Flash LED (cero desfase con obturador)
+    private var lastAeState: Int = CaptureResult.CONTROL_AE_STATE_INACTIVE
+    private var synchronizedFlashRunnable: Runnable? = null
+    private var torchFlashPulseActive = false
 
     private val orientationListener = object : OrientationEventListener(context) {
         override fun onOrientationChanged(orientation: Int) {
@@ -406,12 +404,9 @@ class Camera2Engine(
     }
 
     private fun cancelPendingFlashPrecapture() {
-        waitingForAePrecapture = false
-        aePrecaptureSeen = false
-        aeFlashRequiredSeen = false
-        torchFlashFallbackActive = false
-        aePrecaptureTimeoutRunnable?.let { backgroundHandler?.removeCallbacks(it) }
-        aePrecaptureTimeoutRunnable = null
+        torchFlashPulseActive = false
+        synchronizedFlashRunnable?.let { backgroundHandler?.removeCallbacks(it) }
+        synchronizedFlashRunnable = null
     }
 
     private fun createCameraPreviewSession() {
@@ -500,22 +495,8 @@ class Camera2Engine(
     }
 
     private fun processFlashPrecaptureResult(result: CaptureResult) {
-        if (!waitingForAePrecapture) return
-        val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
-        if (aeState == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) {
-            aePrecaptureSeen = true
-            return
-        }
-        if (aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED) {
-            aeFlashRequiredSeen = true
-        }
-        val ready = aeState == null ||
-            aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
-            aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
-            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
-
-        if (ready && aePrecaptureSeen) {
-            finishPrecaptureAndFireStill(useTorchFallback = false)
+        result.get(CaptureResult.CONTROL_AE_STATE)?.let { state ->
+            lastAeState = state
         }
     }
 
@@ -613,11 +594,8 @@ class Camera2Engine(
                     builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
                 }
                 flashMode == "ON" -> {
-                    builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
-                    builder.set(
-                        CaptureRequest.FLASH_MODE,
-                        if (isStillCapture) CaptureRequest.FLASH_MODE_SINGLE else CaptureRequest.FLASH_MODE_OFF
-                    )
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
                 }
                 flashMode == "AUTO" -> {
                     builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH)
@@ -723,73 +701,37 @@ class Camera2Engine(
             startNightBurstCapture()
             return
         }
-        if (hasHardwareFlash() && (flashMode == "ON" || flashMode == "AUTO")) {
-            startFlashPrecaptureSequence()
+        val needSyncFlash = hasHardwareFlash() && (
+            flashMode == "ON" ||
+            (flashMode == "AUTO" && lastAeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED)
+        )
+        if (needSyncFlash) {
+            startSynchronizedFlashCapture()
             return
         }
         executeSingleStillCapture(useTorchFallback = false)
     }
 
-    private fun startFlashPrecaptureSequence() {
+    private fun startSynchronizedFlashCapture() {
         val session = captureSession ?: return
         val builder = previewRequestBuilder ?: return
-        if (waitingForAePrecapture) return
+        if (torchFlashPulseActive) return
 
         cancelPendingFlashPrecapture()
-        waitingForAePrecapture = true
-        aePrecaptureSeen = false
-        aeFlashRequiredSeen = false
-
+        torchFlashPulseActive = true
         try {
-            applyImagiqQualityParameters(builder, isStillCapture = false)
-            builder.set(
-                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
-                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START
-            )
-            session.capture(builder.build(), previewCaptureCallback, backgroundHandler)
-            builder.set(
-                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
-                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE
-            )
+            // 1. Encendemos el LED 350ms antes para que el sensor enfoque y mida exposición real con luz
+            applyImagiqQualityParameters(builder, isStillCapture = false, forceTorchPulse = true)
+            session.setRepeatingRequest(builder.build(), previewCaptureCallback, backgroundHandler)
 
-            // Si el HAL MediaTek omite PRECAPTURE tras 480ms en FLASH ON (o en AUTO con baja luz),
-            // activamos pulso LED sincronizado de 220ms para garantizar el destello.
-            val timeout = Runnable {
-                if (waitingForAePrecapture) {
-                    val needFallback = (!aePrecaptureSeen) &&
-                        (flashMode == "ON" || (flashMode == "AUTO" && aeFlashRequiredSeen))
-                    finishPrecaptureAndFireStill(useTorchFallback = needFallback)
-                }
+            // 2. Disparamos la foto con el LED encendido exactamente durante la exposición y lo apagamos al terminar
+            val runnable = Runnable {
+                executeSingleStillCapture(useTorchFallback = true)
             }
-            aePrecaptureTimeoutRunnable = timeout
-            backgroundHandler?.postDelayed(timeout, 480L)
+            synchronizedFlashRunnable = runnable
+            backgroundHandler?.postDelayed(runnable, 350L)
         } catch (_: Exception) {
             cancelPendingFlashPrecapture()
-            executeSingleStillCapture(useTorchFallback = flashMode == "ON")
-        }
-    }
-
-    private fun finishPrecaptureAndFireStill(useTorchFallback: Boolean) {
-        if (!waitingForAePrecapture) return
-        waitingForAePrecapture = false
-        aePrecaptureTimeoutRunnable?.let { backgroundHandler?.removeCallbacks(it) }
-        aePrecaptureTimeoutRunnable = null
-
-        if (useTorchFallback && hasHardwareFlash()) {
-            val session = captureSession ?: return
-            val builder = previewRequestBuilder ?: return
-            torchFlashFallbackActive = true
-            try {
-                applyImagiqQualityParameters(builder, isStillCapture = false, forceTorchPulse = true)
-                session.setRepeatingRequest(builder.build(), previewCaptureCallback, backgroundHandler)
-                backgroundHandler?.postDelayed({
-                    executeSingleStillCapture(useTorchFallback = true)
-                }, 220L)
-            } catch (_: Exception) {
-                torchFlashFallbackActive = false
-                executeSingleStillCapture(useTorchFallback = false)
-            }
-        } else {
             executeSingleStillCapture(useTorchFallback = false)
         }
     }
@@ -837,9 +779,7 @@ class Camera2Engine(
                     request: CaptureRequest,
                     result: TotalCaptureResult
                 ) {
-                    if (torchFlashFallbackActive) {
-                        torchFlashFallbackActive = false
-                    }
+                    torchFlashPulseActive = false
                     if (nightBurstRemaining <= 1) {
                         updatePreview()
                     }
@@ -847,7 +787,7 @@ class Camera2Engine(
             }, backgroundHandler)
         } catch (e: Exception) {
             nightBurstRemaining = 0
-            torchFlashFallbackActive = false
+            torchFlashPulseActive = false
             onStatusUpdate("Error al capturar: ${e.message}")
             updatePreview()
         }
@@ -1293,19 +1233,19 @@ class Camera2Engine(
             val cb = channels[2]
 
             // 1. Limpieza agresiva solo en croma (Cr/Cb): borra puntos rojos y manchas sin perder nitidez
-            val medianK = if (isFront) 5 else 3
-            val chromaSigma = if (isFront) 3.4 else if (strongMode) 2.2 else 1.6
+            val medianK = if (isFront) 7 else 3
+            val chromaSigma = if (isFront) 4.8 else if (strongMode) 2.6 else 1.8
             Imgproc.medianBlur(cr, crTemp, medianK)
             Imgproc.medianBlur(cb, cbTemp, medianK)
             Imgproc.GaussianBlur(crTemp, crClean, CvSize(0.0, 0.0), chromaSigma)
             Imgproc.GaussianBlur(cbTemp, cbClean, CvSize(0.0, 0.0), chromaSigma)
 
             // 2. Filtro bilateral en luminancia (Y): alisa grano oscuro respetando bordes (ojos, cejas, tela)
-            val bilateralD = if (isFront) 7 else 5
+            val bilateralD = if (isFront) 9 else 5
             val sigmaVal = when {
-                isFront -> 28.0
-                strongMode -> 18.0
-                else -> 13.0
+                isFront -> 42.0
+                strongMode -> 22.0
+                else -> 14.0
             }
             Imgproc.bilateralFilter(y, ySmooth, bilateralD, sigmaVal, sigmaVal)
 

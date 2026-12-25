@@ -18,6 +18,7 @@ import android.provider.MediaStore
 import android.view.KeyEvent
 import android.view.TextureView
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -257,16 +258,35 @@ fun CamaraAppScreen(
 
     val textureViewRef = remember { mutableStateOf<TextureView?>(null) }
 
-    fun runStudioAiOnUri(targetUri: Uri) {
+    fun runStudioAiOnUri(targetUri: Uri, fromGallery: Boolean = false) {
         if (isAiProcessing) return
         scope.launch {
             isAiProcessing = true
             statusBanner = "Estudio IA limpiando foto..."
-            val res = AiStudioEnhancer.enhanceAndOverwriteUri(context, targetUri)
+            Toast.makeText(context, "Estudio IA procesando...", Toast.LENGTH_SHORT).show()
+            val res = AiStudioEnhancer.enhanceAndSave(
+                context = context,
+                imageUri = targetUri,
+                tryOverwrite = !fromGallery
+            )
             statusBanner = res.message
-            if (res.success && res.thumbnail != null) {
-                lastMediaThumb = res.thumbnail
-                lastMediaUri = targetUri
+            Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+            if (res.missingKey) {
+                showHardwareSheet = true
+            }
+            if (res.success) {
+                if (res.thumbnail != null) lastMediaThumb = res.thumbnail
+                val finalUri = res.resultUri ?: targetUri
+                lastMediaUri = finalUri
+                if (fromGallery) {
+                    try {
+                        val viewIntent = Intent(Intent.ACTION_VIEW, finalUri).apply {
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(viewIntent)
+                    } catch (_: Exception) {
+                    }
+                }
             }
             isAiProcessing = false
         }
@@ -276,7 +296,7 @@ fun CamaraAppScreen(
         ActivityResultContracts.GetContent()
     ) { pickedUri: Uri? ->
         if (pickedUri != null) {
-            runStudioAiOnUri(pickedUri)
+            runStudioAiOnUri(pickedUri, fromGallery = true)
         }
     }
 
@@ -1477,7 +1497,7 @@ fun CamaraAppScreen(
                 containerColor = Color(0xFF10131A),
                 title = {
                     Text(
-                        "Pipeline v2.4.0 • Híbrido IA",
+                        "Pipeline v2.4.1 • Híbrido IA",
                         color = Color(0xFF38BDF8),
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold

@@ -1,11 +1,14 @@
 package com.mike.camara
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
 import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -14,6 +17,9 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.max
 
 object AiStudioEnhancer {
@@ -36,7 +42,9 @@ object AiStudioEnhancer {
     data class EnhanceResult(
         val success: Boolean,
         val message: String,
-        val thumbnail: Bitmap? = null
+        val thumbnail: Bitmap? = null,
+        val resultUri: Uri? = null,
+        val missingKey: Boolean = false
     )
 
     fun saveApiKey(context: Context, key: String) {
@@ -78,12 +86,17 @@ object AiStudioEnhancer {
         }
     }
 
-    suspend fun enhanceAndOverwriteUri(context: Context, imageUri: Uri): EnhanceResult = withContext(Dispatchers.IO) {
+    suspend fun enhanceAndSave(
+        context: Context,
+        imageUri: Uri,
+        tryOverwrite: Boolean = true
+    ): EnhanceResult = withContext(Dispatchers.IO) {
         val apiKey = getApiKey(context)
         if (apiKey.isBlank()) {
             return@withContext EnhanceResult(
                 success = false,
-                message = "Configura tu API Key en Equipo (•••)"
+                message = "Falta configurar tu API Key en Equipo",
+                missingKey = true
             )
         }
         if (!isOnline(context)) {
@@ -105,16 +118,14 @@ object AiStudioEnhancer {
             var enhancedBytes: ByteArray? = null
             var lastError = "Sin respuesta de Estudio IA"
 
-            for (model in CANDIDATE_MODELS) {
-                val (bytes, err) = callGeminiImageEdit(apiKey, model, base64In)
+            val endpointsToTry = buildEndpoints(apiKey)
+            for (endpoint in endpointsToTry) {
+                val (bytes, err) = callGeminiImageEdit(endpoint, base64In)
                 if (bytes != null) {
                     enhancedBytes = bytes
                     break
                 } else if (err != null) {
                     lastError = err
-                    if (!err.contains("404") && !err.contains("not found", ignoreCase = true)) {
-                        break
-                    }
                 }
             }
 
@@ -132,21 +143,53 @@ object AiStudioEnhancer {
             val thumb = Bitmap.createScaledBitmap(decoded, 128, 128, true)
             decoded.recycle()
 
-            val overwritten = overwriteUriBytes(context, imageUri, finalJpeg)
-            if (!overwritten) {
-                thumb.recycle()
-                return@withContext EnhanceResult(false, "No se pudo sobrescribir el archivo")
+            if (tryOverwrite && overwriteUriBytes(context, imageUri, finalJpeg)) {
+                return@withContext EnhanceResult(
+                    success = true,
+                    message = "Estudio IA aplicado (Sobrescrita)",
+                    thumbnail = thumb,
+                    resultUri = imageUri
+                )
             }
 
-            EnhanceResult(
-                success = true,
-                message = "Estudio IA aplicado (Sobrescrita)",
-                thumbnail = thumb
-            )
+            // Si Android bloquea sobrescribir (ej. foto elegida desde la galería), guardamos en DCIM/Camara
+            val savedUri = saveNewStudioJpeg(context, finalJpeg)
+            if (savedUri != null) {
+                return@withContext EnhanceResult(
+                    success = true,
+                    message = "Estudio IA guardado en DCIM/Camara",
+                    thumbnail = thumb,
+                    resultUri = savedUri
+                )
+            }
+
+            thumb.recycle()
+            EnhanceResult(false, "No se pudo guardar el resultado IA")
         } catch (e: Exception) {
-            val reason = e.message?.take(48) ?: "Conexión"
+            val reason = e.message?.take(60) ?: "Error de conexión"
             EnhanceResult(false, "Error Estudio IA: $reason")
         }
+    }
+
+    private fun buildEndpoints(apiKey: String): List<String> {
+        val list = mutableListOf<String>()
+        val isVertexExpressKey = apiKey.startsWith("AQ.")
+        if (isVertexExpressKey) {
+            for (model in CANDIDATE_MODELS) {
+                list.add("https://aiplatform.googleapis.com/v1/publishers/google/models/$model:generateContent?key=$apiKey")
+            }
+            for (model in CANDIDATE_MODELS) {
+                list.add("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
+            }
+        } else {
+            for (model in CANDIDATE_MODELS) {
+                list.add("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey")
+            }
+            for (model in CANDIDATE_MODELS) {
+                list.add("https://aiplatform.googleapis.com/v1/publishers/google/models/$model:generateContent?key=$apiKey")
+            }
+        }
+        return list
     }
 
     private fun prepareJpegForUpload(rawBytes: ByteArray, maxSide: Int): ByteArray? {
@@ -174,31 +217,39 @@ object AiStudioEnhancer {
                 os.write(bytes)
                 os.flush()
                 true
-            } ?: context.contentResolver.openOutputStream(uri, "w")?.use { os ->
-                os.write(bytes)
-                os.flush()
-                true
             } ?: false
         } catch (_: Throwable) {
-            try {
-                context.contentResolver.openOutputStream(uri)?.use { os ->
-                    os.write(bytes)
-                    os.flush()
-                    true
-                } ?: false
-            } catch (_: Throwable) {
-                false
+            false
+        }
+    }
+
+    private fun saveNewStudioJpeg(context: Context, bytes: ByteArray): Uri? {
+        return try {
+            val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "IMG_STUDIO_IA_$timestamp.jpg")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/Camara")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
             }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                resolver.openOutputStream(uri)?.use { it.write(bytes) }
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            uri
+        } catch (_: Throwable) {
+            null
         }
     }
 
     private fun callGeminiImageEdit(
-        apiKey: String,
-        model: String,
+        endpoint: String,
         base64Image: String
     ): Pair<ByteArray?, String?> {
-        val endpoint =
-            "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
         val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 20_000
@@ -213,15 +264,16 @@ object AiStudioEnhancer {
                     "contents",
                     JSONArray().put(
                         JSONObject().apply {
+                            put("role", "user")
                             put(
                                 "parts",
                                 JSONArray()
                                     .put(JSONObject().put("text", STUDIO_PROMPT))
                                     .put(
                                         JSONObject().put(
-                                            "inline_data",
+                                            "inlineData",
                                             JSONObject().apply {
-                                                put("mime_type", "image/jpeg")
+                                                put("mimeType", "image/jpeg")
                                                 put("data", base64Image)
                                             }
                                         )
@@ -253,7 +305,7 @@ object AiStudioEnhancer {
                 } catch (_: Throwable) {
                     "HTTP $code"
                 }
-                val shortErr = errMsg.take(50)
+                val shortErr = errMsg.take(65)
                 return Pair(null, "API $code: $shortErr")
             }
 
