@@ -11,9 +11,8 @@ android {
         applicationId = "com.mike.camara"
         minSdk = 29
         targetSdk = 34
-        versionCode = 13
-        versionName = "2.3.2-MT6878V"
-
+        versionCode = 14
+        versionName = "2.4.0-MT6878V"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -68,7 +67,6 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
     implementation("androidx.activity:activity-compose:1.9.1")
-
     val composeBom = platform("androidx.compose:compose-bom:2024.06.00")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")
@@ -83,6 +81,6 @@ dependencies {
 
     implementation("androidx.exifinterface:exifinterface:1.3.7")
 
-    // OpenCV 4.9.0 nativo (arm64-v8a) para Panorámica rígida ORB + Seam Blend 28px
+    // OpenCV 4.9.0 nativo (arm64-v8a): Panorámica ORB + Reducción de ruido YCrCb/Bilateral offline
     implementation("org.opencv:opencv:4.9.0")
 }

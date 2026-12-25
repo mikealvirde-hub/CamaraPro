@@ -70,10 +70,7 @@ object ShizukuHalBooster {
             BoostStatus(
                 connected = true,
                 halUnlocked = unlockLimits,
-                message = if (unlockLimits)
-                    "Shizuku HAL+ • 3DNR & Cortex-A78"
-                else
-                    "Shizuku conectado • Modo Stock"
+                message = if (unlockLimits) "Shizuku HAL+ • 3DNR & Cortex-A78" else "Shizuku conectado • Modo Stock"
             )
         } catch (_: Throwable) {
             BoostStatus(

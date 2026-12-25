@@ -56,6 +56,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -71,20 +72,17 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
-
     var onVolumeTrigger: (() -> Unit)? = null
 
-    private val shizukuPermissionListener =
-        Shizuku.OnRequestPermissionResultListener { _, grantResult ->
-            if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                ShizukuHalBooster.applyDimensity7400Boost(unlockLimits = true)
-            }
+    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
+        if (grantResult == PackageManager.PERMISSION_GRANTED) {
+            ShizukuHalBooster.applyDimensity7400Boost(unlockLimits = true)
         }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
         try {
             Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
         } catch (_: Throwable) {
@@ -134,7 +132,9 @@ class MainActivity : ComponentActivity() {
                         setResult(Activity.RESULT_CANCELED)
                         finish()
                     },
-                    registerVolumeShutter = { callback -> onVolumeTrigger = callback }
+                    registerVolumeShutter = { callback ->
+                        onVolumeTrigger = callback
+                    }
                 )
             }
         }
@@ -202,7 +202,6 @@ fun CamaraAppScreen(
     var statusBanner by remember { mutableStateOf("Shizuku HAL+ • 13MP f/2.0") }
     var isRecording by remember { mutableStateOf(false) }
     var isFrontCam by remember { mutableStateOf(false) }
-
     var activePrimaryMode by remember { mutableStateOf(if (startInVideoMode) "Video" else "Foto") }
     var activeSubMode by remember { mutableStateOf<String?>(null) }
     var showTopDrawer by remember { mutableStateOf(false) }
@@ -223,6 +222,10 @@ fun CamaraAppScreen(
     var soundOn by remember { mutableStateOf(true) }
     var tapToShoot by remember { mutableStateOf(false) }
     var unlockHalLimits by remember { mutableStateOf(true) }
+
+    var autoAiMode by remember { mutableStateOf(AiStudioEnhancer.getAutoMode(context)) }
+    var apiKeyInput by remember { mutableStateOf(AiStudioEnhancer.getApiKey(context)) }
+    var isAiProcessing by remember { mutableStateOf(false) }
 
     var beautyStrength by remember { mutableFloatStateOf(0.45f) }
     var zoomLevel by remember { mutableFloatStateOf(1.0f) }
@@ -248,21 +251,53 @@ fun CamaraAppScreen(
     var detectedFaces by remember { mutableStateOf<List<RectF>>(emptyList()) }
     var lastMediaThumb by remember { mutableStateOf<Bitmap?>(null) }
     var lastMediaUri by remember { mutableStateOf<Uri?>(null) }
-
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
     var showFocusRing by remember { mutableStateOf(false) }
     var showFrontSoftbox by remember { mutableStateOf(false) }
 
     val textureViewRef = remember { mutableStateOf<TextureView?>(null) }
 
+    fun runStudioAiOnUri(targetUri: Uri) {
+        if (isAiProcessing) return
+        scope.launch {
+            isAiProcessing = true
+            statusBanner = "Estudio IA limpiando foto..."
+            val res = AiStudioEnhancer.enhanceAndOverwriteUri(context, targetUri)
+            statusBanner = res.message
+            if (res.success && res.thumbnail != null) {
+                lastMediaThumb = res.thumbnail
+                lastMediaUri = targetUri
+            }
+            isAiProcessing = false
+        }
+    }
+
+    val galleryAiPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { pickedUri: Uri? ->
+        if (pickedUri != null) {
+            runStudioAiOnUri(pickedUri)
+        }
+    }
+
     val cameraEngine = remember {
         Camera2Engine(
             context = context,
             onStatusUpdate = { statusBanner = it },
-            onMediaSaved = { msg, thumb, uri ->
+            onMediaSaved = { msg, thumb, uri, wasFrontShot ->
                 statusBanner = msg
                 if (thumb != null) lastMediaThumb = thumb
-                if (uri != null) lastMediaUri = uri
+                if (uri != null) {
+                    lastMediaUri = uri
+                    val currentAuto = AiStudioEnhancer.getAutoMode(context)
+                    val shouldAutoAi = thumb != null &&
+                        (currentAuto == "ALL" || (currentAuto == "FRONT" && wasFrontShot)) &&
+                        AiStudioEnhancer.getApiKey(context).isNotBlank() &&
+                        AiStudioEnhancer.isOnline(context)
+                    if (shouldAutoAi) {
+                        runStudioAiOnUri(uri)
+                    }
+                }
             },
             onRecordingState = { isRecording = it },
             onFacesDetected = { detectedFaces = it },
@@ -382,7 +417,6 @@ fun CamaraAppScreen(
             cameraEngine.togglePanoramaCapture(panoDirection)
             return
         }
-
         when (activeSubMode) {
             "Videos cortos" -> {
                 cameraEngine.toggleVideoRecording(highBitratePro = false, customBitrateMbps = 28)
@@ -404,19 +438,13 @@ fun CamaraAppScreen(
                 return
             }
         }
-
         if (activePrimaryMode == "Video") {
             cameraEngine.toggleVideoRecording(highBitratePro = false)
             return
         }
-
         scope.launch {
             if (timerSeconds > 0) {
-                val tone = try {
-                    ToneGenerator(AudioManager.STREAM_NOTIFICATION, 75)
-                } catch (_: Exception) {
-                    null
-                }
+                val tone = try { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 75) } catch (_: Exception) { null }
                 for (sec in timerSeconds downTo 1) {
                     countdownText = sec.toString()
                     if (soundOn) tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 110)
@@ -425,7 +453,6 @@ fun CamaraAppScreen(
                 tone?.release()
                 countdownText = null
             }
-
             if (isFrontCam && (flashMode == "AUTO" || flashMode == "ON")) {
                 showFrontSoftbox = true
                 delay(180L)
@@ -448,7 +475,6 @@ fun CamaraAppScreen(
             .background(Color(0xFF050608))
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-
             // 1. BARRA SUPERIOR RÁPIDA
             Row(
                 modifier = Modifier
@@ -472,7 +498,6 @@ fun CamaraAppScreen(
                     cameraEngine.flashMode = flashMode
                     cameraEngine.updatePreview()
                 }
-
                 TopActionChip(
                     icon = Icons.Outlined.AspectRatio,
                     label = aspectRatio,
@@ -484,7 +509,6 @@ fun CamaraAppScreen(
                         else -> "4:3"
                     }
                 }
-
                 TopActionChip(
                     icon = Icons.Outlined.HdrStrong,
                     label = "HDR+",
@@ -493,24 +517,25 @@ fun CamaraAppScreen(
                     hdrPlus = !hdrPlus
                     cameraEngine.hdrPlusEnabled = hdrPlus
                     cameraEngine.updatePreview()
-                    statusBanner = if (hdrPlus) "HDR+ ZSL activo (Cero fantasmas)" else "HDR+ desactivado"
+                    statusBanner = if (hdrPlus) "HDR+ activo (ZSL inteligente)" else "HDR+ desactivado"
                 }
-
                 TopActionChip(
                     icon = Icons.Outlined.AutoAwesome,
-                    label = scenePreset,
-                    active = scenePreset != "AUTO"
+                    label = if (autoAiMode == "OFF") "IA:OFF" else "IA:$autoAiMode",
+                    active = autoAiMode != "OFF"
                 ) {
-                    scenePreset = when (scenePreset) {
-                        "AUTO" -> "ACCION"
-                        "ACCION" -> "RETRATO"
-                        "RETRATO" -> "ATARDECER"
-                        else -> "AUTO"
+                    autoAiMode = when (autoAiMode) {
+                        "OFF" -> "FRONT"
+                        "FRONT" -> "ALL"
+                        else -> "OFF"
                     }
-                    cameraEngine.scenePreset = scenePreset
-                    cameraEngine.updatePreview()
+                    AiStudioEnhancer.saveAutoMode(context, autoAiMode)
+                    statusBanner = when (autoAiMode) {
+                        "FRONT" -> "Auto Estudio IA: Solo cámara frontal"
+                        "ALL" -> "Auto Estudio IA: Frontal y trasera"
+                        else -> "Estudio IA manual (OpenCV local activo)"
+                    }
                 }
-
                 TopActionChip(
                     icon = Icons.Outlined.Timer,
                     label = if (timerSeconds == 0) "OFF" else "${timerSeconds}S",
@@ -523,7 +548,6 @@ fun CamaraAppScreen(
                         else -> 0
                     }
                 }
-
                 IconButton(
                     onClick = {
                         showHardwareSheet = false
@@ -565,7 +589,13 @@ fun CamaraAppScreen(
                         modifier = Modifier
                             .size(6.dp)
                             .clip(CircleShape)
-                            .background(if (unlockHalLimits) Color(0xFF38BDF8) else Color(0xFF10B981))
+                            .background(
+                                when {
+                                    isAiProcessing -> Color(0xFFE5A93C)
+                                    unlockHalLimits -> Color(0xFF38BDF8)
+                                    else -> Color(0xFF10B981)
+                                }
+                            )
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
@@ -576,9 +606,7 @@ fun CamaraAppScreen(
                         maxLines = 1
                     )
                 }
-
                 Spacer(modifier = Modifier.width(8.dp))
-
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
@@ -657,16 +685,13 @@ fun CamaraAppScreen(
                                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
                                     cameraEngine.openCamera(this@apply)
                                 }
-
                                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
                                     cameraEngine.configureTextureTransform(w, h)
                                 }
-
                                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                                     cameraEngine.closeCamera(keepThread = true)
                                     return true
                                 }
-
                                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                             }
                         }
@@ -744,11 +769,9 @@ fun CamaraAppScreen(
                     }
                 }
 
-                // RECTÁNGULO DE PANORÁMICA RÍGIDA + NIVELADOR
                 if (activePrimaryMode == "Panorámica") {
                     val isLevel = abs(panoPitchOffset) < 0.08f
                     val levelColor = if (isLevel) Color(0xFF10B981) else Color(0xFFEF4444)
-
                     Column(
                         modifier = Modifier
                             .align(Alignment.Center)
@@ -795,9 +818,7 @@ fun CamaraAppScreen(
                                 )
                             }
                         }
-
                         Spacer(modifier = Modifier.height(6.dp))
-
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -818,7 +839,6 @@ fun CamaraAppScreen(
                                         .align(if (panoDirection >= 0) Alignment.CenterStart else Alignment.CenterEnd)
                                 )
                             }
-
                             Canvas(modifier = Modifier.fillMaxSize()) {
                                 val centerY = size.height / 2f
                                 drawLine(
@@ -827,33 +847,18 @@ fun CamaraAppScreen(
                                     end = Offset(size.width, centerY),
                                     strokeWidth = 1.5.dp.toPx()
                                 )
-
                                 val normProg = if (panoRunning) panoProgress.coerceIn(0f, 1f) else 0f
-                                val cursorX = if (panoDirection >= 0) {
-                                    normProg * size.width
-                                } else {
-                                    (1f - normProg) * size.width
-                                }
+                                val cursorX = if (panoDirection >= 0) normProg * size.width else (1f - normProg) * size.width
                                 val cursorY = (centerY + panoPitchOffset * 55.dp.toPx())
                                     .coerceIn(8.dp.toPx(), size.height - 8.dp.toPx())
-
                                 drawLine(
                                     color = Color(0xFFE5A93C),
                                     start = Offset(cursorX, 0f),
                                     end = Offset(cursorX, size.height),
                                     strokeWidth = 2.dp.toPx()
                                 )
-
-                                drawCircle(
-                                    color = levelColor,
-                                    radius = 7.dp.toPx(),
-                                    center = Offset(cursorX, cursorY)
-                                )
-                                drawCircle(
-                                    color = Color.White,
-                                    radius = 2.5.dp.toPx(),
-                                    center = Offset(cursorX, cursorY)
-                                )
+                                drawCircle(color = levelColor, radius = 7.dp.toPx(), center = Offset(cursorX, cursorY))
+                                drawCircle(color = Color.White, radius = 2.5.dp.toPx(), center = Offset(cursorX, cursorY))
                             }
                         }
                     }
@@ -866,6 +871,7 @@ fun CamaraAppScreen(
                         showZoomIndicator = false
                     }
                 }
+
                 if (showZoomIndicator || zoomLevel > 1.01f) {
                     Box(
                         modifier = Modifier
@@ -921,7 +927,56 @@ fun CamaraAppScreen(
                     }
                 }
 
-                // CONTROLES ESPECÍFICOS DEL MODO ACTIVO
+                if (!isExternalCaptureMode && lastMediaUri != null && !isRecording && !panoRunning) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(start = 12.dp, bottom = 12.dp)
+                            .clip(CircleShape)
+                            .background(if (isAiProcessing) Color(0xEE1A1408) else Color(0xCC0D1420))
+                            .border(
+                                1.dp,
+                                if (isAiProcessing) Color(0xFFE5A93C) else Color(0x9938BDF8),
+                                CircleShape
+                            )
+                            .clickable(enabled = !isAiProcessing) {
+                                lastMediaUri?.let { runStudioAiOnUri(it) }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (isAiProcessing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                color = Color(0xFFE5A93C),
+                                strokeWidth = 1.8.dp
+                            )
+                            Text(
+                                text = "Estudio IA...",
+                                color = Color(0xFFE5A93C),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.AutoFixHigh,
+                                contentDescription = "Estudio IA",
+                                tint = Color(0xFF38BDF8),
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "Estudio IA",
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                }
+
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -1018,7 +1073,6 @@ fun CamaraAppScreen(
                                     cameraEngine.updatePreview()
                                 }
                             }
-
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier.padding(horizontal = 4.dp)
@@ -1278,7 +1332,6 @@ fun CamaraAppScreen(
             }
         }
 
-        // MENÚ DESPLEGABLE SUPERIOR (•••)
         AnimatedVisibility(
             visible = showTopDrawer,
             modifier = Modifier
@@ -1323,7 +1376,6 @@ fun CamaraAppScreen(
             }
         }
 
-        // PANEL "MÁS"
         AnimatedVisibility(
             visible = showMorePanel,
             modifier = Modifier
@@ -1384,8 +1436,22 @@ fun CamaraAppScreen(
                         showMorePanel = false
                     }
                 }
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
-                    Spacer(modifier = Modifier.width(18.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    MoreModeTile(Icons.Outlined.AutoFixHigh, "Estudio IA") {
+                        showMorePanel = false
+                        galleryAiPicker.launch("image/*")
+                    }
+                    MoreModeTile(Icons.Outlined.PhotoFilter, "Escena: $scenePreset") {
+                        scenePreset = when (scenePreset) {
+                            "AUTO" -> "ACCION"
+                            "ACCION" -> "RETRATO"
+                            "RETRATO" -> "ATARDECER"
+                            else -> "AUTO"
+                        }
+                        cameraEngine.scenePreset = scenePreset
+                        cameraEngine.updatePreview()
+                        statusBanner = "Escena: $scenePreset"
+                    }
                     MoreModeTile(Icons.Outlined.Edit, "Editar") {
                         showMorePanel = false
                         try {
@@ -1411,7 +1477,7 @@ fun CamaraAppScreen(
                 containerColor = Color(0xFF10131A),
                 title = {
                     Text(
-                        "Pipeline v2.3.2 • MT6878V/TZA",
+                        "Pipeline v2.4.0 • Híbrido IA",
                         color = Color(0xFF38BDF8),
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold
@@ -1419,24 +1485,52 @@ fun CamaraAppScreen(
                 },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("• SoC: MediaTek Dimensity 7400 (4 nm)", color = Color.White, fontSize = 12.sp)
-                        Text("• Disparo: ZSL 1 Fotograma (Cero fantasmas)", color = Color.White, fontSize = 12.sp)
-                        Text("• Sombras: Suavizado de negros + 3DNR/MFNR", color = Color.White, fontSize = 12.sp)
-                        Text("• Panorámica: Traslación Rígida + Costura 28px", color = Color.White, fontSize = 12.sp)
-                        Text("• Sistema: Soporte EXTRA_OUTPUT / Cámara Predeterminada", color = Color(0xFF38BDF8), fontSize = 12.sp)
+                        Text("• SoC: MediaTek Dimensity 7400 (Hilo Urgente)", color = Color.White, fontSize = 11.5.sp)
+                        Text("• Offline: OpenCV YCrCb + Bilateral (Cero saturación)", color = Color.White, fontSize = 11.5.sp)
+                        Text("• Flash: Precaptura AE + Pulso LED sincronizado", color = Color(0xFF10B981), fontSize = 11.5.sp)
                         Text(
                             "• Shizuku: ${if (ShizukuHalBooster.hasPermission()) "Autorizado" else "Pendiente"}",
                             color = Color(0xFFE5A93C),
-                            fontSize = 12.sp
+                            fontSize = 11.5.sp
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            "Gemini API Key (Estudio IA personal):",
+                            color = Color(0xFFBAE6FD),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        OutlinedTextField(
+                            value = apiKeyInput,
+                            onValueChange = { apiKeyInput = it },
+                            singleLine = true,
+                            visualTransformation = PasswordVisualTransformation(),
+                            placeholder = { Text("AIzaSy...", color = Color(0xFF6B7280), fontSize = 11.sp) },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White,
+                                focusedBorderColor = Color(0xFF38BDF8),
+                                unfocusedBorderColor = Color(0x44FFFFFF)
+                            ),
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = {
-                        ShizukuHalBooster.requestPermission()
-                        showHardwareSheet = false
-                    }) {
-                        Text("Autorizar Shizuku", color = Color(0xFFE5A93C))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = {
+                            AiStudioEnhancer.saveApiKey(context, apiKeyInput)
+                            statusBanner = if (apiKeyInput.isNotBlank()) "API Key guardada" else "API Key borrada"
+                            showHardwareSheet = false
+                        }) {
+                            Text("Guardar Key", color = Color(0xFF38BDF8), fontWeight = FontWeight.Bold)
+                        }
+                        TextButton(onClick = {
+                            ShizukuHalBooster.requestPermission()
+                            showHardwareSheet = false
+                        }) {
+                            Text("Shizuku", color = Color(0xFFE5A93C))
+                        }
                     }
                 },
                 dismissButton = {
@@ -1545,7 +1639,7 @@ private fun MoreModeTile(
             Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(22.dp))
         }
         Spacer(modifier = Modifier.height(6.dp))
-        Text(label, color = Color(0xFFE5E7EB), fontSize = 11.sp, textAlign = TextAlign.Center)
+        Text(label, color = Color(0xFFE5E7EB), fontSize = 11.sp, textAlign = TextAlign.Center, maxLines = 1)
     }
 }
 

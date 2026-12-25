@@ -42,6 +42,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.provider.MediaStore
 import android.util.Range
 import android.util.Size
@@ -51,9 +52,11 @@ import android.view.TextureView
 import androidx.exifinterface.media.ExifInterface
 import org.opencv.android.OpenCVLoader
 import org.opencv.android.Utils
+import org.opencv.core.Core
 import org.opencv.core.Mat
 import org.opencv.core.MatOfDMatch
 import org.opencv.core.MatOfKeyPoint
+import org.opencv.core.Size as CvSize
 import org.opencv.features2d.DescriptorMatcher
 import org.opencv.features2d.ORB
 import org.opencv.imgproc.Imgproc
@@ -70,7 +73,7 @@ import kotlin.math.min
 class Camera2Engine(
     private val context: Context,
     private val onStatusUpdate: (String) -> Unit,
-    private val onMediaSaved: (String, Bitmap?, Uri?) -> Unit,
+    private val onMediaSaved: (String, Bitmap?, Uri?, Boolean) -> Unit,
     private val onRecordingState: (Boolean) -> Unit,
     private val onFacesDetected: (List<RectF>) -> Unit,
     private val onPanoramaProgress: (Float, Float, Boolean, Bitmap?) -> Unit,
@@ -80,25 +83,31 @@ class Camera2Engine(
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+
     private var backgroundThread: HandlerThread? = null
     private var backgroundHandler: Handler? = null
-
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var previewRequestBuilder: CaptureRequest.Builder? = null
     private var imageReader: ImageReader? = null
     private var mediaRecorder: MediaRecorder? = null
     private var currentVideoFile: File? = null
-
     private var activeTextureView: TextureView? = null
     private var currentBufferSize: Size = Size(1920, 1080)
+
     private var lensFacing: Int = CameraCharacteristics.LENS_FACING_BACK
     private var currentCameraId: String = "0"
     private var characteristics: CameraCharacteristics? = null
     private var retryCount = 0
-
     private var openCvReady: Boolean = false
     private var deviceOrientationDeg: Int = 0
+
+    // Máquina de estados para disparo fiable de Flash (precaptura AE + fallback LED sincronizado)
+    private var waitingForAePrecapture = false
+    private var aePrecaptureSeen = false
+    private var aeFlashRequiredSeen = false
+    private var aePrecaptureTimeoutRunnable: Runnable? = null
+    private var torchFlashFallbackActive = false
 
     private val orientationListener = object : OrientationEventListener(context) {
         override fun onOrientationChanged(orientation: Int) {
@@ -135,7 +144,6 @@ class Camera2Engine(
     var unlockHalLimits: Boolean = true
     var zoomRatio: Float = 1.0f
     var exposureCompensation: Int = 0
-
     var proModeEnabled: Boolean = false
     var manualIso: Int? = null
     var manualExposureNs: Long? = null
@@ -173,13 +181,11 @@ class Camera2Engine(
 
             val yawRate = event.values[1]
             val pitchRate = event.values[0]
-
             val directionalDelta = -yawRate * dt * panoDirection
             if (directionalDelta > 0f) {
                 panoAccumulatedAngleRad += directionalDelta
             }
             panoPitchOffset = (panoPitchOffset + pitchRate * dt).coerceIn(-0.40f, 0.40f)
-
             val progress = (panoAccumulatedAngleRad / panoTargetTotalAngleRad).coerceIn(0f, 1f)
 
             if (panoAccumulatedAngleRad >= panoNextCaptureAngleRad && panoramaKeyframes.size < 6) {
@@ -201,7 +207,11 @@ class Camera2Engine(
 
     fun startBackgroundThread() {
         if (backgroundThread != null) return
-        backgroundThread = HandlerThread("MT6878V_CameraThread_v2_3_2").also { it.start() }
+        // Prioridad URGENT_DISPLAY beneficia tanto a Modo Shizuku como a Modo Estándar
+        backgroundThread = HandlerThread(
+            "MT6878V_CameraThread_v2_4_0",
+            Process.THREAD_PRIORITY_URGENT_DISPLAY
+        ).also { it.start() }
         backgroundHandler = Handler(backgroundThread!!.looper)
     }
 
@@ -216,6 +226,10 @@ class Camera2Engine(
     }
 
     fun isFrontCamera(): Boolean = lensFacing == CameraCharacteristics.LENS_FACING_FRONT
+
+    private fun hasHardwareFlash(): Boolean {
+        return !isFrontCamera() && (characteristics?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true)
+    }
 
     fun getMaxZoom(): Float {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -246,10 +260,8 @@ class Camera2Engine(
             val matrix = Matrix()
             val centerX = vw / 2f
             val centerY = vh / 2f
-
             val viewAspect = vw.toFloat() / vh.toFloat()
             val bufAspect = bufW / bufH
-
             val scaleX: Float
             val scaleY: Float
             if (viewAspect > bufAspect) {
@@ -259,7 +271,6 @@ class Camera2Engine(
                 scaleX = bufAspect / viewAspect
                 scaleY = 1.0f
             }
-
             matrix.setScale(scaleX, scaleY, centerX, centerY)
             tv.setTransform(matrix)
         }
@@ -291,7 +302,6 @@ class Camera2Engine(
         activeTextureView = textureView
         startBackgroundThread()
         closeCamera(keepThread = true)
-
         try {
             val selectedId = cameraManager.cameraIdList.firstOrNull { id ->
                 val chars = cameraManager.getCameraCharacteristics(id)
@@ -300,7 +310,6 @@ class Camera2Engine(
 
             currentCameraId = selectedId
             characteristics = cameraManager.getCameraCharacteristics(selectedId)
-
             val map = characteristics?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG) ?: arrayOf(Size(1920, 1080))
             val largestSize = jpegSizes.maxByOrNull { it.width * it.height } ?: Size(4160, 3120)
@@ -317,7 +326,6 @@ class Camera2Engine(
                     val bytes = ByteArray(buffer.remaining())
                     buffer.get(bytes)
                     image.close()
-
                     if (nightBurstRemaining > 0) {
                         handleNightBurstFrame(bytes)
                     } else {
@@ -332,7 +340,11 @@ class Camera2Engine(
                     cameraDevice = camera
                     createCameraPreviewSession()
                     val mp = (largestSize.width * largestSize.height) / 1_000_000.0
-                    val sensorLabel = if (isFrontCamera()) "5MP" else "13MP f/2.0 (${String.format(Locale.US, "%.1f", mp)}MP)"
+                    val sensorLabel = if (isFrontCamera()) {
+                        "5MP"
+                    } else {
+                        "13MP f/2.0 (${String.format(Locale.US, "%.1f", mp)}MP)"
+                    }
                     val modeTag = if (unlockHalLimits && ShizukuHalBooster.hasPermission()) {
                         "Shizuku HAL+ • $sensorLabel"
                     } else if (unlockHalLimits) {
@@ -371,6 +383,7 @@ class Camera2Engine(
 
     fun closeCamera(keepThread: Boolean = false) {
         try {
+            cancelPendingFlashPrecapture()
             if (isRecording) stopVideoRecording(reopenPreview = false)
             if (isCapturingPanorama) {
                 isCapturingPanorama = false
@@ -392,6 +405,15 @@ class Camera2Engine(
         }
     }
 
+    private fun cancelPendingFlashPrecapture() {
+        waitingForAePrecapture = false
+        aePrecaptureSeen = false
+        aeFlashRequiredSeen = false
+        torchFlashFallbackActive = false
+        aePrecaptureTimeoutRunnable?.let { backgroundHandler?.removeCallbacks(it) }
+        aePrecaptureTimeoutRunnable = null
+    }
+
     private fun createCameraPreviewSession() {
         val device = cameraDevice ?: return
         val textureView = activeTextureView ?: return
@@ -406,13 +428,11 @@ class Camera2Engine(
         configureTextureTransform()
 
         val previewSurface = Surface(surfaceTexture)
-
         try {
             previewRequestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(previewSurface)
                 applyImagiqQualityParameters(this, isStillCapture = false)
             }
-
             device.createCaptureSession(
                 listOf(previewSurface, readerSurface),
                 object : CameraCaptureSession.StateCallback() {
@@ -434,11 +454,21 @@ class Camera2Engine(
     }
 
     private val previewCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureProgressed(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            partialResult: CaptureResult
+        ) {
+            processFlashPrecaptureResult(partialResult)
+        }
+
         override fun onCaptureCompleted(
             session: CameraCaptureSession,
             request: CaptureRequest,
             result: TotalCaptureResult
         ) {
+            processFlashPrecaptureResult(result)
+
             val faces = result.get(CaptureResult.STATISTICS_FACES)
             val sensorRect = characteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
             if (faces != null && sensorRect != null && faces.isNotEmpty()) {
@@ -449,7 +479,6 @@ class Camera2Engine(
                     val ny1 = b.top.toFloat() / sensorRect.height()
                     val nx2 = b.right.toFloat() / sensorRect.width()
                     val ny2 = b.bottom.toFloat() / sensorRect.height()
-
                     when (sensorOrientation) {
                         90 -> RectF(1f - ny2, nx1, 1f - ny1, nx2)
                         270 -> {
@@ -470,17 +499,43 @@ class Camera2Engine(
         }
     }
 
+    private fun processFlashPrecaptureResult(result: CaptureResult) {
+        if (!waitingForAePrecapture) return
+        val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+        if (aeState == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) {
+            aePrecaptureSeen = true
+            return
+        }
+        if (aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED) {
+            aeFlashRequiredSeen = true
+        }
+        val ready = aeState == null ||
+            aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+            aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
+            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
+
+        if (ready && aePrecaptureSeen) {
+            finishPrecaptureAndFireStill(useTorchFallback = false)
+        }
+    }
+
     fun updatePreview() {
         val session = captureSession ?: return
         val builder = previewRequestBuilder ?: return
         try {
             applyImagiqQualityParameters(builder, isStillCapture = false)
+            builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
             session.setRepeatingRequest(builder.build(), previewCaptureCallback, backgroundHandler)
         } catch (_: Exception) {
         }
     }
 
-    private fun applyImagiqQualityParameters(builder: CaptureRequest.Builder, isStillCapture: Boolean) {
+    private fun applyImagiqQualityParameters(
+        builder: CaptureRequest.Builder,
+        isStillCapture: Boolean,
+        forceTorchPulse: Boolean = false
+    ) {
         val faceModes = characteristics?.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES) ?: intArrayOf()
         if (faceModes.contains(CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE)) {
             builder.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE)
@@ -511,7 +566,6 @@ class Camera2Engine(
             CaptureRequest.TONEMAP_MODE,
             CaptureRequest.TONEMAP_MODE_HIGH_QUALITY
         )
-
         builder.set(
             CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
             CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
@@ -533,26 +587,51 @@ class Camera2Engine(
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             manualIso?.let { builder.set(CaptureRequest.SENSOR_SENSITIVITY, it) }
             manualExposureNs?.let { builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, it) }
+            if (forceTorchPulse && hasHardwareFlash()) {
+                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+            } else if (!isFrontCamera() && flashMode == "TORCH") {
+                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+            } else {
+                builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+            }
         } else if (scenePreset == "ACCION") {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(30, 60))
+            builder.set(
+                CaptureRequest.FLASH_MODE,
+                if (!isFrontCamera() && (flashMode == "TORCH" || forceTorchPulse)) CaptureRequest.FLASH_MODE_TORCH
+                else CaptureRequest.FLASH_MODE_OFF
+            )
         } else {
-            val aeMode = when {
-                isFrontCamera() -> CaptureRequest.CONTROL_AE_MODE_ON
-                flashMode == "ON" -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
-                flashMode == "AUTO" -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
-                else -> CaptureRequest.CONTROL_AE_MODE_ON
+            when {
+                isFrontCamera() -> {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                }
+                forceTorchPulse || flashMode == "TORCH" -> {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+                }
+                flashMode == "ON" -> {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+                    builder.set(
+                        CaptureRequest.FLASH_MODE,
+                        if (isStillCapture) CaptureRequest.FLASH_MODE_SINGLE else CaptureRequest.FLASH_MODE_OFF
+                    )
+                }
+                flashMode == "AUTO" -> {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH)
+                    builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                }
+                else -> {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                }
             }
-            builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
+
             val autoLift = if ((isFrontCamera() || beautyLevel > 0.1f) && exposureCompensation == 0) 1 else 0
             val targetEv = (exposureCompensation + autoLift).coerceIn(minAe, maxAe)
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, targetEv)
-        }
-
-        if (!isFrontCamera() && flashMode == "TORCH") {
-            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
-        } else if (flashMode == "OFF") {
-            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
         }
 
         val effectiveWb = if (!proModeEnabled) {
@@ -572,10 +651,8 @@ class Camera2Engine(
         } else {
             val afModes = characteristics?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
             val bestAf = when {
-                afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) ->
-                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO) ->
-                    CaptureRequest.CONTROL_AF_MODE_AUTO
+                afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) -> CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+                afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO) -> CaptureRequest.CONTROL_AF_MODE_AUTO
                 else -> CaptureRequest.CONTROL_AF_MODE_OFF
             }
             builder.set(CaptureRequest.CONTROL_AF_MODE, bestAf)
@@ -586,7 +663,6 @@ class Camera2Engine(
         val session = captureSession ?: return
         val builder = previewRequestBuilder ?: return
         val sensorRect = characteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
-
         val maxAfRegions = characteristics?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
         val maxAeRegions = characteristics?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
 
@@ -602,7 +678,6 @@ class Camera2Engine(
         val centerX = (rotX.coerceIn(0f, 1f) * sensorRect.width()).toInt()
         val centerY = (rotY.coerceIn(0f, 1f) * sensorRect.height()).toInt()
         val halfSize = (min(sensorRect.width(), sensorRect.height()) * 0.09f).toInt()
-
         val focusArea = Rect(
             max(0, centerX - halfSize),
             max(0, centerY - halfSize),
@@ -618,16 +693,11 @@ class Camera2Engine(
             if (maxAeRegions > 0) {
                 builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meteringRect))
             }
-
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
             session.setRepeatingRequest(builder.build(), previewCaptureCallback, backgroundHandler)
 
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_START)
-            if (maxAeRegions > 0) {
-                builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
-            }
-
             session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession,
@@ -635,7 +705,6 @@ class Camera2Engine(
                     result: TotalCaptureResult
                 ) {
                     builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
-                    builder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
                     try {
                         session.setRepeatingRequest(builder.build(), previewCaptureCallback, backgroundHandler)
                     } catch (_: Exception) {
@@ -654,7 +723,75 @@ class Camera2Engine(
             startNightBurstCapture()
             return
         }
-        executeSingleStillCapture()
+        if (hasHardwareFlash() && (flashMode == "ON" || flashMode == "AUTO")) {
+            startFlashPrecaptureSequence()
+            return
+        }
+        executeSingleStillCapture(useTorchFallback = false)
+    }
+
+    private fun startFlashPrecaptureSequence() {
+        val session = captureSession ?: return
+        val builder = previewRequestBuilder ?: return
+        if (waitingForAePrecapture) return
+
+        cancelPendingFlashPrecapture()
+        waitingForAePrecapture = true
+        aePrecaptureSeen = false
+        aeFlashRequiredSeen = false
+
+        try {
+            applyImagiqQualityParameters(builder, isStillCapture = false)
+            builder.set(
+                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START
+            )
+            session.capture(builder.build(), previewCaptureCallback, backgroundHandler)
+            builder.set(
+                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE
+            )
+
+            // Si el HAL MediaTek omite PRECAPTURE tras 480ms en FLASH ON (o en AUTO con baja luz),
+            // activamos pulso LED sincronizado de 220ms para garantizar el destello.
+            val timeout = Runnable {
+                if (waitingForAePrecapture) {
+                    val needFallback = (!aePrecaptureSeen) &&
+                        (flashMode == "ON" || (flashMode == "AUTO" && aeFlashRequiredSeen))
+                    finishPrecaptureAndFireStill(useTorchFallback = needFallback)
+                }
+            }
+            aePrecaptureTimeoutRunnable = timeout
+            backgroundHandler?.postDelayed(timeout, 480L)
+        } catch (_: Exception) {
+            cancelPendingFlashPrecapture()
+            executeSingleStillCapture(useTorchFallback = flashMode == "ON")
+        }
+    }
+
+    private fun finishPrecaptureAndFireStill(useTorchFallback: Boolean) {
+        if (!waitingForAePrecapture) return
+        waitingForAePrecapture = false
+        aePrecaptureTimeoutRunnable?.let { backgroundHandler?.removeCallbacks(it) }
+        aePrecaptureTimeoutRunnable = null
+
+        if (useTorchFallback && hasHardwareFlash()) {
+            val session = captureSession ?: return
+            val builder = previewRequestBuilder ?: return
+            torchFlashFallbackActive = true
+            try {
+                applyImagiqQualityParameters(builder, isStillCapture = false, forceTorchPulse = true)
+                session.setRepeatingRequest(builder.build(), previewCaptureCallback, backgroundHandler)
+                backgroundHandler?.postDelayed({
+                    executeSingleStillCapture(useTorchFallback = true)
+                }, 220L)
+            } catch (_: Exception) {
+                torchFlashFallbackActive = false
+                executeSingleStillCapture(useTorchFallback = false)
+            }
+        } else {
+            executeSingleStillCapture(useTorchFallback = false)
+        }
     }
 
     private fun startNightBurstCapture() {
@@ -662,10 +799,10 @@ class Camera2Engine(
         nightBurstBitmaps.clear()
         nightBurstRemaining = 3
         onStatusUpdate("Modo Noche • Fusionando 3 fotogramas sin ruido...")
-        executeSingleStillCapture()
+        executeSingleStillCapture(useTorchFallback = false)
     }
 
-    private fun executeSingleStillCapture() {
+    private fun executeSingleStillCapture(useTorchFallback: Boolean) {
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         val readerSurface = imageReader?.surface ?: return
@@ -675,7 +812,9 @@ class Camera2Engine(
         }
 
         try {
-            val template = if (hdrPlusEnabled && !nightModeEnabled) {
+            val flashRequested = hasHardwareFlash() && (flashMode == "ON" || flashMode == "AUTO" || useTorchFallback)
+            // Nunca usar ZSL cuando se solicita flash, ya que ZSL toma un cuadro antiguo sin destello
+            val template = if (hdrPlusEnabled && !nightModeEnabled && !flashRequested) {
                 CameraDevice.TEMPLATE_ZERO_SHUTTER_LAG
             } else {
                 CameraDevice.TEMPLATE_STILL_CAPTURE
@@ -683,7 +822,11 @@ class Camera2Engine(
 
             val captureBuilder = device.createCaptureRequest(template).apply {
                 addTarget(readerSurface)
-                applyImagiqQualityParameters(this, isStillCapture = true)
+                applyImagiqQualityParameters(
+                    this,
+                    isStillCapture = true,
+                    forceTorchPulse = useTorchFallback
+                )
                 set(CaptureRequest.JPEG_QUALITY, 98.toByte())
                 set(CaptureRequest.JPEG_ORIENTATION, getJpegOrientation())
             }
@@ -694,6 +837,9 @@ class Camera2Engine(
                     request: CaptureRequest,
                     result: TotalCaptureResult
                 ) {
+                    if (torchFlashFallbackActive) {
+                        torchFlashFallbackActive = false
+                    }
                     if (nightBurstRemaining <= 1) {
                         updatePreview()
                     }
@@ -701,7 +847,9 @@ class Camera2Engine(
             }, backgroundHandler)
         } catch (e: Exception) {
             nightBurstRemaining = 0
+            torchFlashFallbackActive = false
             onStatusUpdate("Error al capturar: ${e.message}")
+            updatePreview()
         }
     }
 
@@ -712,47 +860,22 @@ class Camera2Engine(
         } catch (_: Exception) {
             ExifInterface.ORIENTATION_NORMAL
         }
-
         val opts = BitmapFactory.Options().apply { inMutable = true }
         val rawBmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, opts) ?: return null
-
         val matrix = Matrix()
         var needsTransform = false
-
         when (exifOrientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> {
-                matrix.postRotate(90f)
-                needsTransform = true
-            }
-            ExifInterface.ORIENTATION_ROTATE_180 -> {
-                matrix.postRotate(180f)
-                needsTransform = true
-            }
-            ExifInterface.ORIENTATION_ROTATE_270 -> {
-                matrix.postRotate(270f)
-                needsTransform = true
-            }
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> {
-                matrix.preScale(-1f, 1f)
-                needsTransform = true
-            }
-            ExifInterface.ORIENTATION_TRANSPOSE -> {
-                matrix.postRotate(90f)
-                matrix.preScale(-1f, 1f)
-                needsTransform = true
-            }
-            ExifInterface.ORIENTATION_TRANSVERSE -> {
-                matrix.postRotate(270f)
-                matrix.preScale(-1f, 1f)
-                needsTransform = true
-            }
+            ExifInterface.ORIENTATION_ROTATE_90 -> { matrix.postRotate(90f); needsTransform = true }
+            ExifInterface.ORIENTATION_ROTATE_180 -> { matrix.postRotate(180f); needsTransform = true }
+            ExifInterface.ORIENTATION_ROTATE_270 -> { matrix.postRotate(270f); needsTransform = true }
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> { matrix.preScale(-1f, 1f); needsTransform = true }
+            ExifInterface.ORIENTATION_TRANSPOSE -> { matrix.postRotate(90f); matrix.preScale(-1f, 1f); needsTransform = true }
+            ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.postRotate(270f); matrix.preScale(-1f, 1f); needsTransform = true }
         }
-
         if (isFrontCamera()) {
             matrix.postScale(-1f, 1f)
             needsTransform = true
         }
-
         return if (needsTransform) {
             val transformed = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, matrix, true)
             if (transformed !== rawBmp) rawBmp.recycle()
@@ -775,10 +898,9 @@ class Camera2Engine(
             }
             nightBurstBitmaps.add(scaled)
         }
-
         nightBurstRemaining--
         if (nightBurstRemaining > 0) {
-            backgroundHandler?.postDelayed({ executeSingleStillCapture() }, 90L)
+            backgroundHandler?.postDelayed({ executeSingleStillCapture(useTorchFallback = false) }, 90L)
         } else {
             if (nightBurstBitmaps.isNotEmpty()) {
                 val merged = fuseNightBitmaps(nightBurstBitmaps)
@@ -794,17 +916,15 @@ class Camera2Engine(
         val base = frames.first().copy(Bitmap.Config.ARGB_8888, true)
         val canvas = Canvas(base)
         val blendPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-
         for (i in 1 until frames.size) {
             blendPaint.alpha = (255f / (i + 1)).toInt()
             canvas.drawBitmap(frames[i], 0f, 0f, blendPaint)
         }
-
         val cm = ColorMatrix(
             floatArrayOf(
-                1.14f, 0f, 0f, 0f, 12f,
-                0f, 1.14f, 0f, 0f, 12f,
-                0f, 0f, 1.14f, 0f, 12f,
+                1.08f, 0f, 0f, 0f, 8f,
+                0f, 1.08f, 0f, 0f, 8f,
+                0f, 0f, 1.08f, 0f, 8f,
                 0f, 0f, 0f, 1f, 0f
             )
         )
@@ -818,13 +938,11 @@ class Camera2Engine(
             finishPanoramaCapture()
             return
         }
-
         val gyro = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
         if (gyro == null) {
             onStatusUpdate("Giroscopio no disponible en este sensor")
             return
         }
-
         panoDirection = direction
         panoramaKeyframes.forEach { it.recycle() }
         panoramaKeyframes.clear()
@@ -833,23 +951,19 @@ class Camera2Engine(
         panoPitchOffset = 0f
         lastGyroTimestampNs = 0L
         isCapturingPanorama = true
-
         try {
             previewRequestBuilder?.set(CaptureRequest.CONTROL_AE_LOCK, true)
             previewRequestBuilder?.set(CaptureRequest.CONTROL_AWB_LOCK, true)
             captureSession?.setRepeatingRequest(previewRequestBuilder!!.build(), previewCaptureCallback, backgroundHandler)
         } catch (_: Exception) {
         }
-
         if (shutterSoundEnabled) {
             actionSound.play(MediaActionSound.START_VIDEO_RECORDING)
         }
-
         capturePanoramaKeyframe()
         val initialStrip = buildLivePreviewStrip()
         onPanoramaProgress(0.05f, 0f, true, initialStrip)
         onStatusUpdate("Panorámica • Gira suavemente siguiendo la flecha")
-
         sensorManager.registerListener(gyroListener, gyro, SensorManager.SENSOR_DELAY_GAME)
     }
 
@@ -903,31 +1017,25 @@ class Camera2Engine(
         isCapturingPanorama = false
         unregisterGyro()
         onPanoramaProgress(0f, 0f, false, null)
-
         if (shutterSoundEnabled) {
             actionSound.play(MediaActionSound.STOP_VIDEO_RECORDING)
         }
-
         if (panoramaKeyframes.size < 2) {
             panoramaKeyframes.forEach { it.recycle() }
             panoramaKeyframes.clear()
             onStatusUpdate("Panorámica cancelada (gira un poco más)")
             return
         }
-
         onStatusUpdate("Ensamblando panorámica (${panoramaKeyframes.size} tomas)...")
-
         val framesSnapshot = if (panoDirection >= 0) {
             panoramaKeyframes.toList()
         } else {
             panoramaKeyframes.reversed()
         }
         panoramaKeyframes.clear()
-
         backgroundHandler?.post {
             val stitched = stitchRigidPanorama(framesSnapshot)
             framesSnapshot.forEach { it.recycle() }
-
             if (stitched != null) {
                 finalizeAndSaveBitmap(stitched, "IMG_PANO_")
             } else {
@@ -938,14 +1046,12 @@ class Camera2Engine(
 
     private fun stitchRigidPanorama(frames: List<Bitmap>): Bitmap? {
         if (frames.size < 2) return null
-
         val w = frames.first().width
         val h = frames.first().height
         val defaultStepX = (w * 0.42f).toInt()
         val minStepX = (w * 0.18f).toInt()
         val maxStepX = (w * 0.68f).toInt()
         val maxStepY = (h * 0.06f).toInt()
-
         val stepOffsets = mutableListOf<Pair<Int, Int>>()
         stepOffsets.add(Pair(0, 0))
 
@@ -953,7 +1059,6 @@ class Camera2Engine(
             try {
                 val orb = ORB.create(850)
                 val matcher = DescriptorMatcher.create(DescriptorMatcher.BRUTEFORCE_HAMMING)
-
                 var prevGray = Mat()
                 var prevKp = MatOfKeyPoint()
                 var prevDesc = Mat()
@@ -972,7 +1077,6 @@ class Camera2Engine(
                     if (idx > 0) {
                         var chosenDx = defaultStepX
                         var chosenDy = 0
-
                         if (!prevDesc.empty() && !desc.empty()) {
                             val matches = MatOfDMatch()
                             matcher.match(desc, prevDesc, matches)
@@ -983,7 +1087,6 @@ class Camera2Engine(
                             val prevKpArr = prevKp.toArray()
                             val dxList = mutableListOf<Float>()
                             val dyList = mutableListOf<Float>()
-
                             for (m in sorted) {
                                 val currPt = kpArr[m.queryIdx].pt
                                 val prevPt = prevKpArr[m.trainIdx].pt
@@ -994,7 +1097,6 @@ class Camera2Engine(
                                     dyList.add(dy)
                                 }
                             }
-
                             if (dxList.size >= 5) {
                                 dxList.sort()
                                 dyList.sort()
@@ -1004,7 +1106,6 @@ class Camera2Engine(
                         }
                         stepOffsets.add(Pair(chosenDx, chosenDy))
                     }
-
                     prevGray.release()
                     prevKp.release()
                     prevDesc.release()
@@ -1012,7 +1113,6 @@ class Camera2Engine(
                     prevKp = kp
                     prevDesc = desc
                 }
-
                 prevGray.release()
                 prevKp.release()
                 prevDesc.release()
@@ -1033,7 +1133,6 @@ class Camera2Engine(
         var curY = 0
         var minY = 0
         var maxY = h
-
         for (i in frames.indices) {
             curX += stepOffsets[i].first
             curY += stepOffsets[i].second
@@ -1042,19 +1141,16 @@ class Camera2Engine(
             if (curY < minY) minY = curY
             if (curY + h > maxY) maxY = curY + h
         }
-
         val totalW = posX.last() + w
         val rawH = maxY - minY
         if (totalW <= w || rawH <= 100) return null
 
         val canvasBmp = Bitmap.createBitmap(totalW, rawH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(canvasBmp)
-
         for (i in frames.indices) {
             val drawX = posX[i].toFloat()
             val drawY = (posY[i] - minY).toFloat()
             val frame = frames[i]
-
             if (i == 0) {
                 canvas.drawBitmap(frame, drawX, drawY, null)
             } else {
@@ -1069,10 +1165,8 @@ class Camera2Engine(
                 feathered.recycle()
             }
         }
-
         val topCrop = posY.maxOf { it - minY }.coerceIn(0, rawH / 4)
         val bottomCrop = posY.minOf { (it - minY) + h }.coerceIn(topCrop + 100, rawH)
-
         val finalPano = Bitmap.createBitmap(canvasBmp, 0, topCrop, totalW, bottomCrop - topCrop)
         if (finalPano !== canvasBmp) canvasBmp.recycle()
         return finalPano
@@ -1082,13 +1176,11 @@ class Camera2Engine(
         val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
         val c = Canvas(out)
         c.drawBitmap(src, 0f, 0f, null)
-
         val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
             shader = LinearGradient(
                 0f, 0f, featherWidth.toFloat(), 0f,
-                Color.TRANSPARENT, Color.BLACK,
-                Shader.TileMode.CLAMP
+                Color.TRANSPARENT, Color.BLACK, Shader.TileMode.CLAMP
             )
         }
         c.drawRect(0f, 0f, featherWidth.toFloat(), src.height.toFloat(), maskPaint)
@@ -1104,33 +1196,27 @@ class Camera2Engine(
     private fun finalizeAndSaveBitmap(sourceBmp: Bitmap, prefix: String) {
         try {
             var bmp = sourceBmp
+            val frontShot = isFrontCamera()
 
-            if (isFrontCamera()) {
-                bmp = enhanceFront5MpClarity(bmp)
-            }
-
-            if (unlockHalLimits || hdrPlusEnabled || nightModeEnabled) {
-                val denoiseStrength = if (unlockHalLimits) 0.76f else 0.40f
-                bmp = applyShadowLumaDenoise(bmp, denoiseStrength)
-            }
-
-            if (unlockHalLimits && beautyLevel <= 0.03f) {
-                bmp = applyCleanNaturalClarity(bmp)
+            // Capa 1 (100% Offline, funciona igual en Shizuku HAL+ y Modo Estándar):
+            // OpenCV YCrCb (elimina puntos rojos/verdes) + Bilateral en Y (alisa grano oscuro sin saturar)
+            bmp = if (openCvReady) {
+                applyOpenCvHybridDenoise(bmp, isFront = frontShot, strongMode = unlockHalLimits || nightModeEnabled)
+            } else {
+                applyShadowLumaDenoiseFallback(bmp, if (unlockHalLimits) 0.72f else 0.45f)
             }
 
             if (beautyLevel > 0.03f) {
                 bmp = applyVisibleSkinBeauty(bmp, beautyLevel)
             }
-
             if (watermarkEnabled || dateTimeWatermarkEnabled) {
                 bmp = drawSubtleOpticalWatermark(bmp)
             }
 
             val out = ByteArrayOutputStream()
-            bmp.compress(Bitmap.CompressFormat.JPEG, 98, out)
+            bmp.compress(Bitmap.CompressFormat.JPEG, 96, out)
             val finalBytes = out.toByteArray()
 
-            // MODO CAPTURA EXTERNA (cuando otra app como Telegram, Drive o navegador abre nuestra cámara)
             if (isExternalCaptureMode) {
                 var savedToTarget = false
                 if (externalOutputUri != null) {
@@ -1143,8 +1229,6 @@ class Camera2Engine(
                     } catch (_: Throwable) {
                     }
                 }
-
-                // También guardamos copia en DCIM/Camara para no perder la foto si la app solo pide thumbnail
                 val savedUri = saveJpegToMediaStore(finalBytes, prefix)
                 val inlineThumb = if (!savedToTarget) {
                     val scale = 512f / max(bmp.width, bmp.height).toFloat()
@@ -1167,7 +1251,6 @@ class Camera2Engine(
             }
 
             bmp.recycle()
-
             val uri = saveJpegToMediaStore(finalBytes, prefix)
             if (uri != null) {
                 val thumb = BitmapFactory.decodeByteArray(finalBytes, 0, finalBytes.size)?.let { full ->
@@ -1176,10 +1259,86 @@ class Camera2Engine(
                     t
                 }
                 val timestamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
-                onMediaSaved("Guardada ($timestamp)", thumb, uri)
+                onMediaSaved("Limpia OpenCV ($timestamp)", thumb, uri, frontShot)
             }
         } catch (e: Exception) {
             onStatusUpdate("Error guardando foto: ${e.message}")
+        }
+    }
+
+    private fun applyOpenCvHybridDenoise(src: Bitmap, isFront: Boolean, strongMode: Boolean): Bitmap {
+        val rgba = Mat()
+        val bgr = Mat()
+        val ycrcb = Mat()
+        val channels = ArrayList<Mat>(3)
+        val ySmooth = Mat()
+        val yBlur = Mat()
+        val ySharp = Mat()
+        val crTemp = Mat()
+        val cbTemp = Mat()
+        val crClean = Mat()
+        val cbClean = Mat()
+        val mergedYcrcb = Mat()
+        val outBgr = Mat()
+        val outRgba = Mat()
+
+        return try {
+            Utils.bitmapToMat(src, rgba)
+            Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
+            Imgproc.cvtColor(bgr, ycrcb, Imgproc.COLOR_BGR2YCrCb)
+            Core.split(ycrcb, channels)
+
+            val y = channels[0]
+            val cr = channels[1]
+            val cb = channels[2]
+
+            // 1. Limpieza agresiva solo en croma (Cr/Cb): borra puntos rojos y manchas sin perder nitidez
+            val medianK = if (isFront) 5 else 3
+            val chromaSigma = if (isFront) 3.4 else if (strongMode) 2.2 else 1.6
+            Imgproc.medianBlur(cr, crTemp, medianK)
+            Imgproc.medianBlur(cb, cbTemp, medianK)
+            Imgproc.GaussianBlur(crTemp, crClean, CvSize(0.0, 0.0), chromaSigma)
+            Imgproc.GaussianBlur(cbTemp, cbClean, CvSize(0.0, 0.0), chromaSigma)
+
+            // 2. Filtro bilateral en luminancia (Y): alisa grano oscuro respetando bordes (ojos, cejas, tela)
+            val bilateralD = if (isFront) 7 else 5
+            val sigmaVal = when {
+                isFront -> 28.0
+                strongMode -> 18.0
+                else -> 13.0
+            }
+            Imgproc.bilateralFilter(y, ySmooth, bilateralD, sigmaVal, sigmaVal)
+
+            // 3. Micro-enfoque sutil solo en luminancia (cero saturación)
+            Imgproc.GaussianBlur(ySmooth, yBlur, CvSize(0.0, 0.0), 1.2)
+            val sharpWeight = if (isFront) 1.14 else 1.10
+            Core.addWeighted(ySmooth, sharpWeight, yBlur, 1.0 - sharpWeight, 0.0, ySharp)
+
+            Core.merge(listOf(ySharp, crClean, cbClean), mergedYcrcb)
+            Imgproc.cvtColor(mergedYcrcb, outBgr, Imgproc.COLOR_YCrCb2BGR)
+            Imgproc.cvtColor(outBgr, outRgba, Imgproc.COLOR_BGR2RGBA)
+
+            val result = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+            Utils.matToBitmap(outRgba, result)
+            src.recycle()
+            result
+        } catch (_: Throwable) {
+            src
+        } finally {
+            rgba.release()
+            bgr.release()
+            ycrcb.release()
+            channels.forEach { it.release() }
+            ySmooth.release()
+            yBlur.release()
+            ySharp.release()
+            crTemp.release()
+            cbTemp.release()
+            crClean.release()
+            cbClean.release()
+            mergedYcrcb.release()
+            outBgr.release()
+            outRgba.release()
         }
     }
 
@@ -1187,23 +1346,19 @@ class Camera2Engine(
         return try {
             val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
             val fileName = "$prefix$timestamp.jpg"
-
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
                 put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/Camara")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
-
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
                 resolver.openOutputStream(uri)?.use { it.write(finalBytes) }
-
                 if (locationTagEnabled) {
                     writeLocationExifIfAvailable(uri)
                 }
-
                 values.clear()
                 values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
@@ -1212,25 +1367,6 @@ class Camera2Engine(
         } catch (_: Exception) {
             null
         }
-    }
-
-    private fun applyCleanNaturalClarity(src: Bitmap): Bitmap {
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        val cm = ColorMatrix(
-            floatArrayOf(
-                1.06f, 0.01f, 0.00f, 0f, -3f,
-                0.00f, 1.06f, 0.01f, 0f, -3f,
-                0.00f, 0.01f, 1.05f, 0f, -2f,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            colorFilter = ColorMatrixColorFilter(cm)
-        }
-        canvas.drawBitmap(src, 0f, 0f, paint)
-        src.recycle()
-        return out
     }
 
     @SuppressLint("MissingPermission")
@@ -1250,10 +1386,9 @@ class Camera2Engine(
         }
     }
 
-    private fun applyShadowLumaDenoise(src: Bitmap, strength: Float): Bitmap {
+    private fun applyShadowLumaDenoiseFallback(src: Bitmap, strength: Float): Bitmap {
         val w = src.width
         val h = src.height
-
         val scale = if (w > 2000) 0.25f else 0.32f
         val downW = max(1, (w * scale).toInt())
         val downH = max(1, (h * scale).toInt())
@@ -1267,66 +1402,39 @@ class Camera2Engine(
         smooth.getPixels(smoothPixels, 0, w, 0, 0, w, h)
         smooth.recycle()
 
-        val maxShadowBlend = strength.coerceIn(0f, 1f) * 0.88f
-
+        val maxShadowBlend = strength.coerceIn(0f, 1f) * 0.85f
         for (i in origPixels.indices) {
             val c = origPixels[i]
             val r = (c shr 16) and 0xFF
             val g = (c shr 8) and 0xFF
             val b = c and 0xFF
-
             val luma = (r * 77 + g * 150 + b * 29) shr 8
-
             if (luma < 120) {
                 val sc = smoothPixels[i]
                 val sr = (sc shr 16) and 0xFF
                 val sg = (sc shr 8) and 0xFF
                 val sb = sc and 0xFF
-
                 val edgeDiff = (abs(r - sr) + abs(g - sg) + abs(b - sb)) / 3
                 if (edgeDiff < 28) {
                     val darknessWeight = (120f - luma) / 120f
                     val edgeAttenuation = (28f - edgeDiff) / 28f
-                    val blend = (darknessWeight * edgeAttenuation * maxShadowBlend).coerceIn(0f, 0.90f)
-
+                    val blend = (darknessWeight * edgeAttenuation * maxShadowBlend).coerceIn(0f, 0.88f)
                     val nr = (r + (sr - r) * blend).toInt().coerceIn(0, 255)
                     val ng = (g + (sg - g) * blend).toInt().coerceIn(0, 255)
                     val nb = (b + (sb - b) * blend).toInt().coerceIn(0, 255)
-
                     origPixels[i] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
                 }
             }
         }
-
         val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         result.setPixels(origPixels, 0, w, 0, 0, w, h)
         src.recycle()
         return result
     }
 
-    private fun enhanceFront5MpClarity(src: Bitmap): Bitmap {
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        val cm = ColorMatrix(
-            floatArrayOf(
-                1.10f, 0.02f, 0.00f, 0f, -4f,
-                0.01f, 1.09f, 0.01f, 0f, -3f,
-                0.00f, 0.01f, 1.07f, 0f, -2f,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            colorFilter = ColorMatrixColorFilter(cm)
-        }
-        canvas.drawBitmap(src, 0f, 0f, paint)
-        src.recycle()
-        return out
-    }
-
     private fun applyVisibleSkinBeauty(src: Bitmap, strength: Float): Bitmap {
         val w = src.width
         val h = src.height
-
         val pass1W = max(1, (w * 0.12f).toInt())
         val pass1H = max(1, (h * 0.12f).toInt())
         val down1 = Bitmap.createScaledBitmap(src, pass1W, pass1H, true)
@@ -1339,36 +1447,29 @@ class Camera2Engine(
         smooth1.getPixels(smoothPixels, 0, w, 0, 0, w, h)
         smooth1.recycle()
 
-        val alpha = (strength.coerceIn(0f, 1f) * 0.88f)
-        val skinGlow = (strength * 14f).toInt()
-
+        val alpha = (strength.coerceIn(0f, 1f) * 0.82f)
+        val skinGlow = (strength * 10f).toInt()
         for (i in origPixels.indices) {
             val c = origPixels[i]
             val r = (c shr 16) and 0xFF
             val g = (c shr 8) and 0xFF
             val b = c and 0xFF
-
             val isSkinTone = r > 55 && g > 32 && b > 18 &&
                 r >= g - 4 && r > b &&
                 (max(r, max(g, b)) - min(r, min(g, b))) > 8
-
             if (isSkinTone) {
                 val sc = smoothPixels[i]
                 val sr = (sc shr 16) and 0xFF
                 val sg = (sc shr 8) and 0xFF
                 val sb = sc and 0xFF
-
                 val edgeContrast = (abs(r - sr) + abs(g - sg) + abs(b - sb)) / 3
                 val wBlend = if (edgeContrast > 36) alpha * 0.20f else alpha
-
                 val nr = (r + (sr - r) * wBlend + skinGlow).toInt().coerceIn(0, 255)
                 val ng = (g + (sg - g) * wBlend + skinGlow).toInt().coerceIn(0, 255)
                 val nb = (b + (sb - b) * wBlend + (skinGlow * 0.85f)).toInt().coerceIn(0, 255)
-
                 origPixels[i] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
             }
         }
-
         val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         result.setPixels(origPixels, 0, w, 0, 0, w, h)
         src.recycle()
@@ -1380,36 +1481,31 @@ class Camera2Engine(
         val canvas = Canvas(out)
         val margin = max(24f, out.width * 0.028f)
         val baseSize = max(22f, out.height * 0.018f)
-
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             textSize = baseSize
             isFakeBoldText = true
             setShadowLayer(4f, 1.5f, 1.5f, Color.argb(200, 0, 0, 0))
         }
-
         val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(225, 235, 238, 245)
             textSize = baseSize * 0.82f
             setShadowLayer(4f, 1.5f, 1.5f, Color.argb(200, 0, 0, 0))
         }
-
         var cursorY = out.height - margin
-
         if (dateTimeWatermarkEnabled) {
-            val dateStr = SimpleDateFormat("dd/MM/yyyy  HH:mm", Locale.getDefault()).format(Date())
+            val dateStr = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date())
             canvas.drawText(dateStr, margin, cursorY, subPaint)
             cursorY -= baseSize * 1.25f
         }
-
         if (watermarkEnabled) {
-            val label = if (isFrontCamera())
-                "ALLDOCUBE 80 MINI TURBO  |  5MP"
-            else
-                "ALLDOCUBE 80 MINI TURBO  |  13MP f/2.0"
+            val label = if (isFrontCamera()) {
+                "ALLDOCUBE 80 MINI TURBO | 5MP"
+            } else {
+                "ALLDOCUBE 80 MINI TURBO | 13MP f/2.0"
+            }
             canvas.drawText(label, margin, cursorY, textPaint)
         }
-
         src.recycle()
         return out
     }
@@ -1423,28 +1519,23 @@ class Camera2Engine(
             stopVideoRecording(reopenPreview = true)
             return
         }
-
         val device = cameraDevice ?: return
         val textureView = activeTextureView ?: return
         val surfaceTexture = textureView.surfaceTexture ?: return
-
         try {
             captureSession?.close()
             captureSession = null
 
             val map = characteristics?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val videoSizes = map?.getOutputSizes(MediaRecorder::class.java) ?: arrayOf(Size(1920, 1080))
-
             val maxPixels = if (unlockHalLimits || highBitratePro) 2560 * 1440 else if (isFrontCamera()) 1280 * 720 else 1920 * 1080
             val targetVideoSize = videoSizes
                 .filter { it.width * it.height <= maxPixels && it.width <= 2560 }
-                .maxByOrNull { it.width * it.height }
-                ?: Size(1920, 1080)
+                .maxByOrNull { it.width * it.height } ?: Size(1920, 1080)
 
             val fpsRanges = characteristics?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
             val supports60 = (unlockHalLimits || highBitratePro) && timelapseIntervalSec == 0 && fpsRanges.any { it.upper >= 60 }
             val chosenFps = if (supports60) 60 else 30
-
             val bitrateBps = when {
                 customBitrateMbps != null -> customBitrateMbps * 1_000_000
                 highBitratePro -> 50_000_000
@@ -1510,10 +1601,11 @@ class Camera2Engine(
                         mediaRecorder?.start()
                         isRecording = true
                         onRecordingState(true)
-                        val info = if (timelapseIntervalSec > 0)
+                        val info = if (timelapseIntervalSec > 0) {
                             "INTERVALOS (${timelapseIntervalSec}s) • ${targetVideoSize.width}x${targetVideoSize.height}"
-                        else
+                        } else {
                             "REC HEVC ${targetVideoSize.width}x${targetVideoSize.height} @ ${chosenFps}fps"
+                        }
                         onStatusUpdate(info)
                     }
 
@@ -1570,8 +1662,7 @@ class Camera2Engine(
                         onExternalCaptureComplete?.invoke(null, externalOutputUri ?: uri)
                         return
                     }
-
-                    onMediaSaved("Video guardado: ${file.name}", null, uri)
+                    onMediaSaved("Video guardado: ${file.name}", null, uri, isFrontCamera())
                 }
             }
         } catch (_: Exception) {
