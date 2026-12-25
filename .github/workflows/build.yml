@@ -1,8 +1,8 @@
-name: Build Camara APK
+name: Build Camara Pro APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -19,28 +19,26 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Organize flat files in runner workspace
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Prepare flat source structure
         run: |
           mkdir -p src_flat res/values res/drawable
-          cp *.kt src_flat/ 2>/dev/null || true
-          if [ -f strings.xml ]; then cp strings.xml res/values/; fi
-          if [ -f ic_launcher_camera.xml ]; then cp ic_launcher_camera.xml res/drawable/; fi
+          cp *.kt src_flat/
+          cp strings.xml res/values/strings.xml
+          cp ic_launcher_camera.xml res/drawable/ic_launcher_camera.xml
 
-      - name: Install Android SDK Platform 34 & Build-Tools
-        run: |
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
-          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
-
-      - name: Generate Gradle Wrapper
-        run: |
-          gradle wrapper --gradle-version 8.7
-          chmod +x ./gradlew
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon --stacktrace
+        run: gradle assembleDebug --no-daemon
 
-      - name: Upload Camara APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Camara-MT6878V-v2.3.2
+          name: CamaraPro-v2.4.0-debug
           path: build/outputs/apk/debug/*.apk
